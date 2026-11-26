@@ -2648,6 +2648,13 @@ def check_login() -> bool:
             st.session_state["auth_ok"] = True
             st.session_state["auth_email"] = email.strip()
             st.session_state["auth_role"] = user.get("role", "viewer")
+            # Restricciones opcionales por usuario (ver tabla USERS en Secrets):
+            #   sections        = ["Meta Ads"]               → solo esas secciones del menú
+            #   accounts        = ["Guinea Mobile [NDPE]"]   → solo esas cuentas del selector de Meta
+            #   campaign_prefix = "GUINEA"                   → solo campañas cuyo nombre empiece así
+            st.session_state["auth_sections"] = [str(s) for s in (user.get("sections") or [])]
+            st.session_state["auth_accounts"] = [str(a) for a in (user.get("accounts") or [])]
+            st.session_state["auth_prefix"]   = str(user.get("campaign_prefix") or "").strip()
             st.rerun()
         else:
             st.error("Correo o contraseña incorrectos.")
@@ -2658,6 +2665,30 @@ if not check_login():
 
 ROLE = st.session_state.get("auth_role", "viewer")
 IS_ADMIN = ROLE == "admin"
+# "editor" = puede publicar anuncios en Meta (Crear Anuncio) pero no usa funciones de admin
+# (parrilla de contenidos, campañas de Google Ads). El admin también puede publicar en Meta.
+CAN_PUBLISH_META = ROLE in ("admin", "editor")
+
+AUTH_SECTIONS = st.session_state.get("auth_sections") or []
+AUTH_ACCOUNTS = st.session_state.get("auth_accounts") or []
+AUTH_PREFIX   = st.session_state.get("auth_prefix") or ""
+
+ALL_SECTIONS = ["📋 Resumen", "📊 Meta Ads", "🔍 Google Ads", "📈 Web Analytics", "🖱️ Clarity"]
+if AUTH_SECTIONS:
+    _allowed_keys = [s.strip().lower() for s in AUTH_SECTIONS]
+    VISIBLE_SECTIONS = [s for s in ALL_SECTIONS if any(k in s.lower() for k in _allowed_keys)] or ALL_SECTIONS[:0]
+else:
+    VISIBLE_SECTIONS = ALL_SECTIONS
+VISIBLE_ACCOUNT_LABELS = [l for l in ACCOUNTS.keys() if (not AUTH_ACCOUNTS or l in AUTH_ACCOUNTS)]
+if not VISIBLE_SECTIONS or not VISIBLE_ACCOUNT_LABELS:
+    st.error("Tu usuario no tiene secciones o cuentas habilitadas. Pide a un administrador que revise tu acceso.")
+    st.stop()
+
+def scope_by_prefix(df, col="Campaña"):
+    """Si el usuario tiene `campaign_prefix`, deja solo las campañas cuyo nombre empiece con ese prefijo."""
+    if not AUTH_PREFIX or df is None or not hasattr(df, "empty") or df.empty or col not in df.columns:
+        return df
+    return df[df[col].astype(str).str.upper().str.startswith(AUTH_PREFIX.upper())]
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UI
@@ -2670,23 +2701,23 @@ with col_time:
 
 with st.sidebar:
     st.header("🗂️ Accesos")
-    _role_label = "🛠️ Administrador" if IS_ADMIN else "👁️ Solo lectura"
+    _role_label = "🛠️ Administrador" if IS_ADMIN else ("✍️ Editor" if ROLE == "editor" else "👁️ Solo lectura")
     st.caption(f"Sesión: **{st.session_state.get('auth_email', '')}** · {_role_label}")
     if st.button("Cerrar sesión", key="btn_logout", use_container_width=True):
-        for _k in ("auth_ok", "auth_email", "auth_role"):
+        for _k in ("auth_ok", "auth_email", "auth_role", "auth_sections", "auth_accounts", "auth_prefix"):
             st.session_state.pop(_k, None)
         st.rerun()
     st.divider()
     nav_section = st.radio(
         "Selecciona una plataforma",
-        ["📋 Resumen", "📊 Meta Ads", "🔍 Google Ads", "📈 Web Analytics", "🖱️ Clarity"],
+        VISIBLE_SECTIONS,
         label_visibility="collapsed",
     )
     st.divider()
 
     if nav_section == "📋 Resumen":
         st.subheader("Filtros — Resumen")
-        resumen_account_label = st.selectbox("Cuenta (Meta Ads)", list(ACCOUNTS.keys()), key="resumen_account_label")
+        resumen_account_label = st.selectbox("Cuenta (Meta Ads)", VISIBLE_ACCOUNT_LABELS, key="resumen_account_label")
         resumen_account_id    = ACCOUNTS[resumen_account_label]
         resumen_date_label    = st.selectbox("Período", list(DATE_OPTIONS.keys()), index=2, key="resumen_date_label")
         resumen_date_preset   = DATE_OPTIONS[resumen_date_label]
@@ -2713,7 +2744,7 @@ with st.sidebar:
 
     elif nav_section == "📊 Meta Ads":
         st.subheader("Filtros — Meta Ads")
-        account_label = st.selectbox("Cuenta", list(ACCOUNTS.keys()))
+        account_label = st.selectbox("Cuenta", VISIBLE_ACCOUNT_LABELS)
         account_id    = ACCOUNTS[account_label]
         date_label    = st.selectbox("Período", list(DATE_OPTIONS.keys()), index=2)
         date_preset   = DATE_OPTIONS[date_label]
@@ -3032,7 +3063,7 @@ elif nav_section == "📊 Meta Ads":
         meta_load_error = None
         with st.spinner("Cargando datos de Meta Ads..."):
             try:
-                df = fetch_campaigns(account_id, date_preset, since_str, until_str)
+                df = scope_by_prefix(fetch_campaigns(account_id, date_preset, since_str, until_str))
             except Exception as e:
                 df = pd.DataFrame()
                 meta_load_error = e
@@ -3200,7 +3231,7 @@ elif nav_section == "📊 Meta Ads":
     # TAB 2 — CREAR ANUNCIO
     # ══════════════════════════════════════════════════════════════════════════════
     with tab_create:
-        if not IS_ADMIN:
+        if not CAN_PUBLISH_META:
             st.info(
                 "🔒 Esta sección es solo para administradores. Tu cuenta tiene acceso de solo "
                 "lectura y no puede crear ni publicar anuncios."
@@ -3235,6 +3266,8 @@ elif nav_section == "📊 Meta Ads":
             p1a, p1b = st.columns(2)
             with p1a:
                 camp_name = st.text_input("Nombre de la campaña *", placeholder="ej. JUL26_Ventas_Ilimitados")
+                if AUTH_PREFIX:
+                    st.caption(f"🏷️ El nombre se guardará con el prefijo **{AUTH_PREFIX}_** para que aparezca en tu dashboard.")
             with p1b:
                 obj_label = st.selectbox("Objetivo *", list(OBJECTIVES.keys()))
                 objective = OBJECTIVES[obj_label]
@@ -3591,7 +3624,8 @@ elif nav_section == "📊 Meta Ads":
                             result = create_full_ad(
                                 account_id=account_id,
                                 page_id=page_id_input,
-                                camp_name=camp_name,
+                                camp_name=(camp_name if (not AUTH_PREFIX or camp_name.upper().startswith(AUTH_PREFIX.upper()))
+                                           else f"{AUTH_PREFIX}_{camp_name}"),
                                 objective=objective,
                                 adset_configs=adset_configs,
                                 countries=selected_countries,
@@ -3756,7 +3790,7 @@ elif nav_section == "📊 Meta Ads":
         ai_load_failed = False
         with st.spinner("Cargando campañas y fase de aprendizaje..."):
             try:
-                ai_df_full = fetch_campaigns(account_id, date_preset, since_str, until_str)
+                ai_df_full = scope_by_prefix(fetch_campaigns(account_id, date_preset, since_str, until_str))
             except Exception:
                 ai_df_full = pd.DataFrame()
                 ai_load_failed = True
@@ -3769,7 +3803,7 @@ elif nav_section == "📊 Meta Ads":
             ai_learning_df = pd.DataFrame()
             if not ai_load_failed:
                 try:
-                    ai_learning_df = fetch_learning_status(account_id)
+                    ai_learning_df = scope_by_prefix(fetch_learning_status(account_id))
                 except Exception as e:
                     st.warning(f"No se pudo cargar la fase de aprendizaje de los conjuntos de anuncios: {e}")
 
