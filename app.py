@@ -182,7 +182,9 @@ ACCOUNTS = {
 #   account_id = "act_1234567890"
 #   page_id    = "1122334455"
 # El ACCESS_TOKEN actual debe tener acceso a esa cuenta publicitaria y a esa página.
-ACCOUNT_PAGE_IDS = {}   # account_id -> page_id (si una cuenta no aparece aquí, usa el PAGE_ID global)
+ACCOUNT_PAGE_IDS = {}   # etiqueta del selector -> page_id (si no aparece aquí, usa el PAGE_ID global).
+                        # Va por etiqueta (no por act_) porque varias etiquetas pueden compartir la misma
+                        # cuenta publicitaria y publicar con páginas de Facebook distintas.
 _EXTRA_RAW = get_secret("META_EXTRA_ACCOUNTS")
 try:
     for _label, _cfg in (_EXTRA_RAW.items() if _EXTRA_RAW else []):
@@ -194,7 +196,7 @@ try:
             _acc = "act_" + _acc
         ACCOUNTS[str(_label)] = _acc
         if _cfg.get("page_id"):
-            ACCOUNT_PAGE_IDS[_acc] = str(_cfg["page_id"]).strip()
+            ACCOUNT_PAGE_IDS[str(_label)] = str(_cfg["page_id"]).strip()
 except Exception:
     pass
 
@@ -3213,8 +3215,8 @@ elif nav_section == "📊 Meta Ads":
             )
 
             # Page ID
-            page_id_input = ACCOUNT_PAGE_IDS.get(account_id) or PAGE_ID or ""
-            if account_id in ACCOUNT_PAGE_IDS:
+            page_id_input = ACCOUNT_PAGE_IDS.get(account_label) or PAGE_ID or ""
+            if account_label in ACCOUNT_PAGE_IDS:
                 st.caption(f"📄 Publicando con la página de Facebook de **{account_label}** (ID `{page_id_input}`).")
             if not page_id_input:
                 st.warning("Configura `PAGE_ID` en Streamlit Cloud → Settings → Secrets con el ID de tu página de Facebook.")
@@ -3654,7 +3656,7 @@ elif nav_section == "📊 Meta Ads":
             st.session_state["grid_generated"] = True
 
         if IS_ADMIN and st.session_state.get("grid_generated"):
-            grid_page_id = ACCOUNT_PAGE_IDS.get(account_id) or PAGE_ID or globals().get("page_id_input", "")
+            grid_page_id = ACCOUNT_PAGE_IDS.get(account_label) or PAGE_ID or globals().get("page_id_input", "")
             if not grid_page_id:
                 st.warning(
                     "No se detectó `PAGE_ID` en Secrets — la parte de contenido orgánico usará solo buenas "
@@ -3751,18 +3753,29 @@ elif nav_section == "📊 Meta Ads":
             "sin usar una IA de pago."
         )
 
+        ai_load_failed = False
         with st.spinner("Cargando campañas y fase de aprendizaje..."):
-            ai_df_full = fetch_campaigns(account_id, date_preset, since_str, until_str)
-            ai_raw_view = ai_df_full if show_paused else ai_df_full[ai_df_full["Estado"] == "ACTIVE"]
+            try:
+                ai_df_full = fetch_campaigns(account_id, date_preset, since_str, until_str)
+            except Exception:
+                ai_df_full = pd.DataFrame()
+                ai_load_failed = True
+            if ai_df_full.empty:
+                ai_raw_view = ai_df_full
+            else:
+                ai_raw_view = ai_df_full if show_paused else ai_df_full[ai_df_full["Estado"] == "ACTIVE"]
             ai_view_df = apply_platform_filter(ai_raw_view, platform_filter) if not ai_raw_view.empty else ai_raw_view
 
-            try:
-                ai_learning_df = fetch_learning_status(account_id)
-            except Exception as e:
-                ai_learning_df = pd.DataFrame()
-                st.warning(f"No se pudo cargar la fase de aprendizaje de los conjuntos de anuncios: {e}")
+            ai_learning_df = pd.DataFrame()
+            if not ai_load_failed:
+                try:
+                    ai_learning_df = fetch_learning_status(account_id)
+                except Exception as e:
+                    st.warning(f"No se pudo cargar la fase de aprendizaje de los conjuntos de anuncios: {e}")
 
-        if ai_view_df is None or ai_view_df.empty:
+        if ai_load_failed:
+            st.error(f"No se pudo leer la cuenta **{account_label}** en Meta — revisa el aviso de permisos en la pestaña Dashboard.")
+        elif ai_view_df is None or ai_view_df.empty:
             st.info("No hay campañas para analizar en este período y cuenta.")
         else:
             if ai_learning_df is not None and not ai_learning_df.empty:
