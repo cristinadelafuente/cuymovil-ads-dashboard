@@ -2023,7 +2023,7 @@ def _sales_channel_bucket(source_medium: str) -> str:
     """Clasifica un 'fuente / medio' de GA4 en un canal de negocio — separa Meta Ads en Facebook e
     Instagram, identifica Google Ads, y agrupa/etiqueta el resto de fuentes que puede reconocer."""
     s = source_medium.lower()
-    is_paid = any(k in s for k in ["cpc", "ppc", "paid", "display", "cpm"])
+    is_paid = any(k in s for k in ["cpc", "ppc", "paid", "display", "cpm"]) or s.endswith("/ ads")
 
     if "facebook" in s or s.startswith("fb "):
         return "📘 Meta Ads — Facebook" if is_paid else "📘 Facebook (orgánico)"
@@ -2064,6 +2064,98 @@ def build_sales_by_channel(origin_df: pd.DataFrame) -> pd.DataFrame:
     total_ventas = grouped["Ventas"].sum()
     grouped["% de ventas"] = (grouped["Ventas"] / total_ventas * 100) if total_ventas else 0.0
     return grouped.sort_values("Ventas", ascending=False).reset_index(drop=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RESULTADOS POR UTM — sesiones y ventas de GA4 de los anuncios de Meta, cruzadas con el gasto
+# ══════════════════════════════════════════════════════════════════════════════
+META_UTM_SOURCES = {"fb", "ig", "facebook", "instagram", "an", "msg"}
+META_UTM_MEDIUMS = {"paid", "paidsocial", "ads", "cpc"}
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_ga_utm_results(property_id: str, start_date: str, end_date: str) -> pd.DataFrame:
+    from google.analytics.data_v1beta.types import RunReportRequest, DateRange, Dimension, Metric
+    client = init_ga_client()
+    request = RunReportRequest(
+        property=f"properties/{property_id}",
+        dimensions=[Dimension(name=n) for n in
+                    ("sessionSource", "sessionMedium", "sessionCampaignName", "sessionManualAdContent")],
+        metrics=[Metric(name="sessions"), Metric(name="conversions")],
+        date_ranges=[DateRange(start_date=start_date, end_date=end_date)],
+        limit=10000,
+    )
+    response = client.run_report(request)
+    rows = [{
+        "Fuente":     r.dimension_values[0].value,
+        "Medio":      r.dimension_values[1].value,
+        "utm_campaign": r.dimension_values[2].value,
+        "Anuncio":    r.dimension_values[3].value,
+        "Sesiones":   float(r.metric_values[0].value),
+        "Ventas":     float(r.metric_values[1].value),
+    } for r in response.rows]
+    return pd.DataFrame(rows)
+
+def _match_meta_campaign(utm_value: str, names: list) -> str:
+    """Nombre exacto primero; si no, la única campaña que contenga el valor (ej. 'pescador')."""
+    v = (utm_value or "").strip().lower()
+    if v in ("", "(not set)", "(direct)", "(referral)", "(organic)"):
+        return "Sin utm_campaign"
+    exact = [n for n in names if n.strip().lower() == v]
+    if exact:
+        return exact[0]
+    partial = [n for n in names if v in n.lower()]
+    return partial[0] if len(partial) == 1 else utm_value
+
+def build_utm_tables(utm_df: pd.DataFrame, meta_df: pd.DataFrame):
+    """Devuelve (por campaña, por anuncio) solo con el tráfico pagado de Meta."""
+    if utm_df is None or utm_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    d = utm_df[utm_df["Fuente"].str.lower().isin(META_UTM_SOURCES)
+               & utm_df["Medio"].str.lower().isin(META_UTM_MEDIUMS)].copy()
+    if d.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    has_meta = meta_df is not None and not meta_df.empty
+    spend = meta_df.groupby("Campaña")["Gasto_Total"].sum().to_dict() if has_meta else {}
+    d["Campaña"] = d["utm_campaign"].apply(lambda v: _match_meta_campaign(v, list(spend)))
+
+    camp = d.groupby("Campaña", as_index=False)[["Sesiones", "Ventas"]].sum()
+    camp["Conversión %"] = (camp["Ventas"] / camp["Sesiones"].where(camp["Sesiones"] > 0)) * 100
+    camp["Gasto"] = camp["Campaña"].map(spend).astype(float)
+    camp["Costo por venta"] = camp["Gasto"] / camp["Ventas"].where(camp["Ventas"] > 0)
+
+    ads = d.groupby(["Campaña", "Anuncio"], as_index=False)[["Sesiones", "Ventas"]].sum()
+    return (camp.sort_values(["Ventas", "Sesiones"], ascending=False),
+            ads.sort_values(["Ventas", "Sesiones"], ascending=False))
+
+def render_utm_results(meta_df, date_preset: str, since_str: str, until_str: str, show_ads: bool = False):
+    st.subheader("🏷️ Resultados por UTM (Meta Ads)")
+    if "gcp_service_account" not in st.secrets:
+        st.info("Google Analytics no está conectado (falta la cuenta de servicio en Secrets).")
+        return
+    try:
+        start, end = get_ga_date_range(date_preset, since_str, until_str)
+        with st.spinner("Cargando resultados por UTM..."):
+            camp, ads = build_utm_tables(fetch_ga_utm_results(GA_PROPERTY_ID, start, end), meta_df)
+    except Exception as e:
+        st.warning(f"No se pudieron cargar los resultados por UTM: {e}")
+        return
+    camp, ads = scope_by_prefix(camp), scope_by_prefix(ads)
+    if camp.empty:
+        st.info("No hay sesiones de anuncios de Meta con UTM en este período.")
+        return
+    st.caption(
+        f"Sesiones y ventas según GA4 ({start} a {end}); gasto según Meta (Facebook + Instagram). "
+        "Las campañas de instalación de app no aparecen porque no usan UTM. "
+        "'—' significa que no hay ventas o que el utm_campaign no coincide con ninguna campaña."
+    )
+    st.dataframe(
+        camp.style.format({"Sesiones": "{:,.0f}", "Ventas": "{:,.0f}", "Conversión %": "{:.1f}%",
+                           "Gasto": "${:,.2f}", "Costo por venta": "${:,.2f}"}, na_rep="—"),
+        use_container_width=True, hide_index=True,
+    )
+    if show_ads:
+        with st.expander("Ver detalle por anuncio (utm_content)"):
+            st.dataframe(ads.style.format({"Sesiones": "{:,.0f}", "Ventas": "{:,.0f}"}),
+                         use_container_width=True, hide_index=True)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # ANÁLISIS UNIFICADO (Resumen) — narrativa automática + preguntas libres
@@ -2989,6 +3081,11 @@ if nav_section == "📋 Resumen":
 
     st.divider()
 
+    # Resultados por UTM
+    render_utm_results(scope_by_prefix(meta_df_r), resumen_date_preset, resumen_since_str, resumen_until_str)
+
+    st.divider()
+
     # Desglose por dominio — cuy.pe vs secure.guinea.pe
     st.subheader("📱 Desglose por dominio")
     if "gcp_service_account" in st.secrets:
@@ -3093,6 +3190,10 @@ elif nav_section == "📊 Meta Ads":
 
             # Aplica el filtro de plataforma a TODAS las métricas (gasto, impresiones, clics, CTR, CPC, alcance, frecuencia)
             view_df = apply_platform_filter(raw_view_df, platform_filter)
+
+            # Resultados por UTM (incluye campañas pausadas para no perder su gasto)
+            render_utm_results(df, date_preset, since_str, until_str, show_ads=True)
+            st.divider()
 
             # KPIs
             st.subheader("Resumen del período")
