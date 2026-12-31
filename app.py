@@ -1997,6 +1997,10 @@ def generate_google_display_recommendations(gads_df: pd.DataFrame) -> dict:
 # VENTAS POR CANAL — atribución vía GA4 (conversions), separando Meta Ads FB/IG,
 # Google Ads y otras fuentes identificadas
 # ══════════════════════════════════════════════════════════════════════════════
+# Compra web = llegada a secure.guinea.pe/cuy/successful (evento form_step_5 en GTM).
+# "conversions" suma además descargas de la app y leads, por eso no sirve como venta.
+GA_SALES_METRIC = "keyEvents:form_step_5"
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_ga_sales_by_source(property_id: str, start_date: str, end_date: str, limit: int = 30) -> pd.DataFrame:
     """Trae conversiones (ventas) y sesiones por fuente/medio de sesión (sessionSourceMedium),
@@ -2006,9 +2010,9 @@ def fetch_ga_sales_by_source(property_id: str, start_date: str, end_date: str, l
     request = RunReportRequest(
         property=f"properties/{property_id}",
         dimensions=[Dimension(name="sessionSourceMedium")],
-        metrics=[Metric(name="conversions"), Metric(name="sessions")],
+        metrics=[Metric(name=GA_SALES_METRIC), Metric(name="sessions")],
         date_ranges=[DateRange(start_date=start_date, end_date=end_date)],
-        order_bys=[OrderBy(metric=OrderBy.MetricOrderBy(metric_name="conversions"), desc=True)],
+        order_bys=[OrderBy(metric=OrderBy.MetricOrderBy(metric_name=GA_SALES_METRIC), desc=True)],
         limit=limit,
     )
     response = client.run_report(request)
@@ -2079,7 +2083,7 @@ def fetch_ga_utm_results(property_id: str, start_date: str, end_date: str) -> pd
         property=f"properties/{property_id}",
         dimensions=[Dimension(name=n) for n in
                     ("sessionSource", "sessionMedium", "sessionCampaignName", "sessionManualAdContent")],
-        metrics=[Metric(name="sessions"), Metric(name="conversions")],
+        metrics=[Metric(name="sessions"), Metric(name=GA_SALES_METRIC)],
         date_ranges=[DateRange(start_date=start_date, end_date=end_date)],
         limit=10000,
     )
@@ -2145,7 +2149,7 @@ def render_utm_results(meta_df, date_preset: str, since_str: str, until_str: str
         st.info("No hay sesiones de anuncios de Meta con UTM en este período.")
         return
     st.caption(
-        f"Sesiones y ventas según GA4 ({start} a {end}); gasto según Meta (Facebook + Instagram). "
+        f"Sesiones y compras web (página de compra exitosa) según GA4 ({start} a {end}); gasto según Meta (Facebook + Instagram). "
         "Las campañas de instalación de app no aparecen porque no usan UTM. "
         "'—' significa que no hay ventas o que el utm_campaign no coincide con ninguna campaña."
     )
@@ -3043,7 +3047,7 @@ if nav_section == "📋 Resumen":
     # Ventas por canal — atribución vía GA4 (conversions), separando Meta Ads FB/IG, Google Ads y otras fuentes
     st.subheader("💰 Ventas por canal")
     st.caption(
-        "Ventas (conversiones registradas en GA4) atribuidas por fuente de la sesión — separa Meta Ads en "
+        "Compras web (llegadas a la página de compra exitosa, según GA4) atribuidas por fuente de la sesión — separa Meta Ads en "
         "Facebook e Instagram, Google Ads, y otras fuentes que el sistema identifica automáticamente."
     )
     if "gcp_service_account" in st.secrets:
