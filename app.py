@@ -2115,7 +2115,9 @@ def build_utm_tables(utm_df: pd.DataFrame, meta_df: pd.DataFrame):
         return pd.DataFrame(), pd.DataFrame()
     has_meta = meta_df is not None and not meta_df.empty
     spend = meta_df.groupby("Campaña")["Gasto_Total"].sum().to_dict() if has_meta else {}
-    d["Campaña"] = d["utm_campaign"].apply(lambda v: _match_meta_campaign(v, list(spend)))
+    # Meta a veces manda el ID de la campaña en utm_campaign: se traduce a su nombre
+    ids = dict(zip(meta_df["id"].astype(str), meta_df["Campaña"])) if has_meta else {}
+    d["Campaña"] = d["utm_campaign"].apply(lambda v: ids.get(str(v).strip()) or _match_meta_campaign(v, list(spend)))
 
     camp = d.groupby("Campaña", as_index=False)[["Sesiones", "Ventas"]].sum()
     camp["Conversión %"] = (camp["Ventas"] / camp["Sesiones"].where(camp["Sesiones"] > 0)) * 100
@@ -2147,9 +2149,12 @@ def render_utm_results(meta_df, date_preset: str, since_str: str, until_str: str
         "Las campañas de instalación de app no aparecen porque no usan UTM. "
         "'—' significa que no hay ventas o que el utm_campaign no coincide con ninguna campaña."
     )
+    # st.dataframe muestra "None" en celdas vacías: se formatea a texto antes de mostrar
+    shown = camp.copy()
+    for col, fmt in {"Conversión %": "{:.1f}%", "Gasto": "${:,.2f}", "Costo por venta": "${:,.2f}"}.items():
+        shown[col] = camp[col].apply(lambda x: "—" if pd.isna(x) else fmt.format(x))
     st.dataframe(
-        camp.style.format({"Sesiones": "{:,.0f}", "Ventas": "{:,.0f}", "Conversión %": "{:.1f}%",
-                           "Gasto": "${:,.2f}", "Costo por venta": "${:,.2f}"}, na_rep="—"),
+        shown.style.format({"Sesiones": "{:,.0f}", "Ventas": "{:,.0f}"}),
         use_container_width=True, hide_index=True,
     )
     if show_ads:
